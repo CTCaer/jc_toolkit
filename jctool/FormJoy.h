@@ -4449,7 +4449,10 @@ public ref class FormJoy : public System::Windows::Forms::Form
         unsigned char batt_info[3];
         memset(batt_info, 0, sizeof(batt_info));
 
-        get_battery(batt_info);
+        if (get_battery(batt_info)) {
+            this->toolStripLabel_batt->Text = L" N/A";
+            return;
+        }
 
         int batt_percent = 0;
         int batt = ((u8)batt_info[0] & 0xF0) >> 4;
@@ -4532,11 +4535,28 @@ public ref class FormJoy : public System::Windows::Forms::Form
     }
 
     private: System::Void update_temperature() {
-        unsigned char temp_info[2];
+        unsigned char temp_info[3];
         memset(temp_info, 0, sizeof(temp_info));
-        get_temperature(temp_info);
-        // Convert reading to Celsius according to datasheet
-        float temperature_c = 25.0f + uint16_to_int16(temp_info[1] << 8 | temp_info[0]) * 0.0625f;
+        int error = get_temperature(temp_info);
+
+        // Sensitivity depends on the IMU fitted: LSM6DS3(H) is 16 LSB/C, newer LSM6DS parts are 256 LSB/C.
+        float lsb_per_c = 0.0f;
+        switch (temp_info[2]) {
+            case 0x69:
+                lsb_per_c = 16.0f;
+                break;
+            case 0x6A:
+            case 0x6B:
+            case 0x6C:
+                lsb_per_c = 256.0f;
+                break;
+        }
+        this->toolStripLabel_temp->ToolTipText = String::Format(L"IMU ID: 0x{0:X2}", temp_info[2]);
+        if (error || lsb_per_c == 0.0f) {
+            this->toolStripLabel_temp->Text = L"N/A ";
+            return;
+        }
+        float temperature_c = 25.0f + uint16_to_int16(temp_info[1] << 8 | temp_info[0]) / lsb_per_c;
         float temperature_f = temperature_c * 1.8f + 32;
 
         if (temp_celsius)
@@ -4900,7 +4920,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
                 }
             }
             for (int i = 28; i < 36; i++) {
-                if (validation_magic[i] != this->backup_spi[0x1FF4 + i - 22])
+                if (validation_magic[i] != this->backup_spi[0x1FF4 + i - 28])
                 {
                     ota_exists = false;
                     break;
@@ -5460,7 +5480,7 @@ public ref class FormJoy : public System::Windows::Forms::Form
                     memset(sn_backup, 0x00, sizeof(sn_backup));
                     
                     //Check if sn is original
-                    get_spi_data(0x6000, 0x10, spi_sn);
+                    error = get_spi_data(0x6000, 0x10, spi_sn);
                     for (int i = 0; i < 3; i++) {
                         if (spi_sn[i] != sn_magic[i]) {
                             sn_ok = 0;
@@ -5468,8 +5488,9 @@ public ref class FormJoy : public System::Windows::Forms::Form
                         }
                     }
                     //Check if already made
-                    get_spi_data(0xF000, 0x1, sn_backup);
-                    if (sn_ok && sn_backup[0] == 0xFF)
+                    if (error == 0)
+                        error = get_spi_data(0xF000, 0x1, sn_backup);
+                    if (error == 0 && sn_ok && sn_backup[0] == 0xFF)
                         error = write_spi_data(0xF000, 0x10, spi_sn);
                     Sleep(100);
                     array<Char>^ mn_str_sn = this->textBox_chg_sn->Text->ToCharArray();
@@ -6413,14 +6434,19 @@ public ref class FormJoy : public System::Windows::Forms::Form
         memset(stick_model_pro_right, 0, sizeof(stick_model_pro_right));
         memset(decoded_stick_pair,    0, sizeof(decoded_stick_pair));
 
-        get_spi_data(0x8010, sizeof(user_stick_cal), user_stick_cal);
+        int error = get_spi_data(0x8010, sizeof(user_stick_cal), user_stick_cal);
         Sleep(100);
-        get_spi_data(0x8026, sizeof(user_sensor_cal), user_sensor_cal);
+        error |= get_spi_data(0x8026, sizeof(user_sensor_cal), user_sensor_cal);
         Sleep(100);
-        get_spi_data(0x6089, sizeof(stick_model_main_left), stick_model_main_left);
+        error |= get_spi_data(0x6089, sizeof(stick_model_main_left), stick_model_main_left);
         if (handle_ok == 3) {
             Sleep(100);
-            get_spi_data(0x609B, sizeof(stick_model_pro_right), stick_model_pro_right);
+            error |= get_spi_data(0x609B, sizeof(stick_model_pro_right), stick_model_pro_right);
+        }
+        if (error) {
+            MessageBox::Show(L"Failed to read the calibration from the device!\n\nDo not write the calibration. Try to refresh again.",
+                L"Error!", MessageBoxButtons::OK, MessageBoxIcon::Stop);
+            return;
         }
 
         // Left stick user cal
