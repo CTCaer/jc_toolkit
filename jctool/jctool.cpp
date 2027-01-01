@@ -212,7 +212,7 @@ int get_spi_data(u32 offset, const u16 read_len, u8 *test_buf) {
         int retries = 0;
         while (1) {
             res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-            if ((*(u16*)&buf[0xD] == 0x1090) && (*(uint32_t*)&buf[0xF] == offset))
+            if (res >= 0x14 + read_len && (*(u16*)&buf[0xD] == 0x1090) && (*(uint32_t*)&buf[0xF] == offset))
                 goto check_result;
 
             retries++;
@@ -255,7 +255,7 @@ int write_spi_data(u32 offset, const u16 write_len, u8* test_buf) {
         int retries = 0;
         while (1) {
             res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-            if (*(u16*)&buf[0xD] == 0x1180)
+            if (res > 0xF && *(u16*)&buf[0xD] == 0x1180)
                 goto check_result;
 
             retries++;
@@ -267,7 +267,8 @@ int write_spi_data(u32 offset, const u16 write_len, u8* test_buf) {
             return 1;
     }
     check_result:
-    return 0;
+    // The ACK carries a status byte: 0x00 is success, 0x01 is write protected.
+    return buf[0xF] == 0x00 ? 0 : 1;
 }
 
 
@@ -287,7 +288,7 @@ int get_device_info(u8* test_buf) {
         int retries = 0;
         while (1) {
             res = hid_read_timeout(handle, buf, sizeof(buf), 64);        
-            if (*(u16*)&buf[0xD] == 0x0282)
+            if (res > 0x18 && *(u16*)&buf[0xD] == 0x0282)
                 goto check_result;
 
             retries++;
@@ -296,7 +297,7 @@ int get_device_info(u8* test_buf) {
         }
         error_reading++;
         if (error_reading > 20)
-            break;
+            return 1;
     }
     check_result:
     for (int i = 0; i < 0xA; i++) {
@@ -323,7 +324,7 @@ int get_battery(u8* test_buf) {
         int retries = 0;
         while (1) {
             res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-            if (*(u16*)&buf[0xD] == 0x50D0)
+            if (res > 0x18 && *(u16*)&buf[0xD] == 0x50D0)
                 goto check_result;
 
             retries++;
@@ -332,7 +333,7 @@ int get_battery(u8* test_buf) {
         }
         error_reading++;
         if (error_reading > 20)
-            break;
+            return 1;
     }
     check_result:
     test_buf[0] = buf[0x2];
@@ -343,100 +344,68 @@ int get_battery(u8* test_buf) {
 }
 
 
-int get_temperature(u8* test_buf) {
-    int res;
+static int read_imu_regs(u8 reg, u8 count, u8* out) {
     u8 buf[49];
-    int error_reading = 0;
-    bool imu_changed = false;
-
-    while (1) {
-        memset(buf, 0, sizeof(buf));
-        auto hdr = (brcm_hdr *)buf;
-        auto pkt = (brcm_cmd_01 *)(hdr + 1);
-        hdr->cmd = 1;
-        hdr->timer = timming_byte & 0xF;
-        timming_byte++;
-        pkt->subcmd = 0x43;
-        pkt->subcmd_arg.arg1 = 0x10;
-        pkt->subcmd_arg.arg2 = 0x01;
-        res = hid_write(handle, buf, sizeof(buf));
-        int retries = 0;
-        while (1) {
-            res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-            if (*(u16*)&buf[0xD] == 0x43C0)
-                goto check_result;
-
-            retries++;
-            if (retries > 8 || res == 0)
-                break;
-        }
-        error_reading++;
-        if (error_reading > 20)
-            break;
-    }
-    check_result:
-    if ((buf[0x11] >> 4) == 0x0) {
-
+    for (int attempt = 0; attempt < 20; attempt++) {
         memset(buf, 0, sizeof(buf));
         auto hdr = (brcm_hdr *)buf;
         auto pkt = (brcm_cmd_01 *)(hdr + 1);
         hdr->cmd = 0x01;
         hdr->timer = timming_byte & 0xF;
         timming_byte++;
-        pkt->subcmd = 0x40;
-        pkt->subcmd_arg.arg1 = 0x01;
-        res = hid_write(handle, buf, sizeof(buf));
-        res = hid_read_timeout(handle, buf, 0, 64);
+        pkt->subcmd = 0x43;
+        pkt->subcmd_arg.arg1 = reg;
+        pkt->subcmd_arg.arg2 = count;
+        hid_write(handle, buf, sizeof(buf));
+        for (int retries = 0; retries < 9; retries++) {
+            int res = hid_read_timeout(handle, buf, sizeof(buf), 64);
+            if (res <= 0)
+                break;
+            // The reply echoes the register, so stale replies can be told apart.
+            if (res >= 0x11 + count && *(u16*)&buf[0xD] == 0x43C0 && buf[0xF] == reg) {
+                memcpy(out, buf + 0x11, count);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
 
-        imu_changed = true;
 
+static void set_imu_enabled(u8 enabled) {
+    u8 buf[49];
+    memset(buf, 0, sizeof(buf));
+    auto hdr = (brcm_hdr *)buf;
+    auto pkt = (brcm_cmd_01 *)(hdr + 1);
+    hdr->cmd = 0x01;
+    hdr->timer = timming_byte & 0xF;
+    timming_byte++;
+    pkt->subcmd = 0x40;
+    pkt->subcmd_arg.arg1 = enabled;
+    hid_write(handle, buf, sizeof(buf));
+    hid_read_timeout(handle, buf, 0, 64);
+}
+
+
+// test_buf: raw temperature (little endian), then the IMU WHO_AM_I value.
+int get_temperature(u8* test_buf) {
+    u8 ctrl1_xl = 0;
+    if (read_imu_regs(0x0F, 1, test_buf + 2) || read_imu_regs(0x10, 1, &ctrl1_xl))
+        return 1;
+
+    bool imu_changed = (ctrl1_xl >> 4) == 0x0;
+    if (imu_changed) {
+        set_imu_enabled(0x01);
         // Let temperature sensor stabilize for a little bit.
         Sleep(64);
     }
-    error_reading = 0;
-    while (1) {
-        memset(buf, 0, sizeof(buf));
-        auto hdr = (brcm_hdr *)buf;
-        auto pkt = (brcm_cmd_01 *)(hdr + 1);
-        hdr->cmd = 1;
-        hdr->timer = timming_byte & 0xF;
-        timming_byte++;
-        pkt->subcmd = 0x43;
-        pkt->subcmd_arg.arg1 = 0x20;
-        pkt->subcmd_arg.arg2 = 0x02;
-        res = hid_write(handle, buf, sizeof(buf));
-        int retries = 0;
-        while (1) {
-            res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-            if (*(u16*)&buf[0xD] == 0x43C0)
-                goto check_result2;
 
-            retries++;
-            if (retries > 8 || res == 0)
-                break;
-        }
-        error_reading++;
-        if (error_reading > 20)
-            break;
-    }
-    check_result2:
-    test_buf[0] = buf[0x11];
-    test_buf[1] = buf[0x12];
+    int error = read_imu_regs(0x20, 2, test_buf);
 
-    if (imu_changed) {
-        memset(buf, 0, sizeof(buf));
-        auto hdr = (brcm_hdr *)buf;
-        auto pkt = (brcm_cmd_01 *)(hdr + 1);
-        hdr->cmd = 0x01;
-        hdr->timer = timming_byte & 0xF;
-        timming_byte++;
-        pkt->subcmd = 0x40;
-        pkt->subcmd_arg.arg1 = 0x00;
-        res = hid_write(handle, buf, sizeof(buf));
-        res = hid_read_timeout(handle, buf, 0, 64);
-    }
+    if (imu_changed)
+        set_imu_enabled(0x00);
 
-    return 0;
+    return error;
 }
 
 
@@ -446,11 +415,13 @@ int dump_spi(const char *dev_name) {
 
     String^ filename_sys = gcnew String(file_dev_name.c_str());
     file_dev_name = "./" + file_dev_name;
+    // Dump to a side file, so an existing backup survives a failed or cancelled dump.
+    std::string part_name = file_dev_name + ".part";
 
     FILE *f;
     errno_t err;
 
-    if ((err = fopen_s(&f, file_dev_name.c_str(), "wb")) != 0) {
+    if ((err = fopen_s(&f, part_name.c_str(), "wb")) != 0) {
         MessageBox::Show(L"Cannot open file " + filename_sys + L" for writing!\n\nError: " + err, L"Error opening file!", MessageBoxButtons::OK ,MessageBoxIcon::Exclamation);
         
         return 1;
@@ -483,27 +454,39 @@ int dump_spi(const char *dev_name) {
             int retries = 0;
             while (1) {
                 res = hid_read_timeout(handle, buf, sizeof(buf), 64);
-                if ((*(u16*)&buf[0xD] == 0x1090) && (*(uint32_t*)&buf[0xF] == offset))
+                if (res >= 0x14 + read_len && (*(u16*)&buf[0xD] == 0x1090) && (*(uint32_t*)&buf[0xF] == offset))
                     goto check_result;
 
                 retries++;
                 if (retries > 8 || res == 0)
                     break;
             }
-            if (retries > 8)
-                error_reading++;
-            if (error_reading > 10) {
+            // Timeouts count too, otherwise a lost controller hangs the dump forever.
+            error_reading++;
+            if (error_reading > 50) {
                 fclose(f);
+                remove(part_name.c_str());
                 return 1;
             }     
         }
         check_result:
-        fwrite(buf + 0x14, read_len, 1, f);
+        if (fwrite(buf + 0x14, read_len, 1, f) != 1) {
+            fclose(f);
+            remove(part_name.c_str());
+            return 1;
+        }
         offset += read_len;
         if (offset == 0x7FFE6)
             read_len = 0x1A;
     }
-    fclose(f);
+    if (fclose(f) != 0 || cancel_spi_dump) {
+        remove(part_name.c_str());
+        return 1;
+    }
+    if (!MoveFileExA(part_name.c_str(), file_dev_name.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        remove(part_name.c_str());
+        return 1;
+    }
 
     return 0;
 }
